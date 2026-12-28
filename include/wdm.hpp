@@ -15,6 +15,8 @@
 #include "wdm/prho.hpp"
 #include "wdm/srho.hpp"
 
+#include <utility>
+
 //! Weighted dependence measures
 namespace wdm {
 
@@ -59,13 +61,13 @@ wdm(std::vector<double> x,
     return std::numeric_limits<double>::quiet_NaN();
 
   if (methods::is_hoeffding(method))
-    return impl::hoeffd(x, y, weights);
+    return impl::hoeffd(std::move(x), std::move(y), std::move(weights));
   if (methods::is_kendall(method))
-    return impl::ktau(x, y, weights);
+    return impl::ktau(std::move(x), std::move(y), std::move(weights));
   if (methods::is_pearson(method))
-    return impl::prho(x, y, weights);
+    return impl::prho(std::move(x), std::move(y), std::move(weights));
   if (methods::is_spearman(method))
-    return impl::srho(x, y, weights);
+    return impl::srho(std::move(x), std::move(y), std::move(weights));
   if (methods::is_blomqvist(method))
     return impl::bbeta(x, y, weights);
   if (methods::is_chatterjee(method)) {

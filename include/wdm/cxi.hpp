@@ -33,10 +33,7 @@ sort_chatterjee_observations(std::vector<double>& x,
                              const std::vector<int>& seeds)
 {
   std::vector<size_t> order = utils::get_order(x);
-  bool tied = false;
-  for (size_t k = 1; k < order.size(); ++k)
-    tied = tied || (x[order[k]] == x[order[k - 1]]);
-  if (tied) {
+  if (utils::has_ties(x, order)) {
     utils::order_ties_by_key(order, x, tie_keys(x.size(), seeds));
   }
 

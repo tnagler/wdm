@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <string>
+#include <tuple>
 #include <vector>
 #include <wdm/ranks.hpp>
 
@@ -109,6 +112,118 @@ test_order_within_ties()
       if (x[j] == x[i])
         in_input_order = first[j] < first[i];
   test::check(in_input_order, "'first' ranks many ties in input order");
+}
+
+//! `n` values in no particular order: `levels` distinct ones, or else mostly
+//! distinct ones of both signs and all magnitudes, with some special values.
+std::vector<double>
+scrambled_values(size_t n, size_t levels, size_t multiplier)
+{
+  const double special[] = { 0.0,
+                             -0.0,
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::max(),
+                             std::numeric_limits<double>::denorm_min(),
+                             -std::numeric_limits<double>::denorm_min() };
+  std::vector<double> x(n);
+  for (size_t i = 0; i < n; ++i) {
+    const size_t k = ((i + 1) * multiplier) % 10007;
+    if (levels > 0) {
+      x[i] = static_cast<double>(k % levels) - 1.0;
+    } else if (k % 20 == 0) {
+      x[i] = special[(k / 20) % 7];
+    } else {
+      x[i] = std::ldexp(static_cast<double>(k) - 5000.5,
+                        static_cast<int>(k % 41) - 20);
+    }
+  }
+  return x;
+}
+
+void
+test_order_matches_stable_sort()
+{
+  // short vectors are sorted by another algorithm than long ones
+  for (size_t n : { 0, 1, 2, 60, 127, 128, 129, 1000 }) {
+    for (size_t levels : { 0, 1, 2, 9 }) {
+      const auto x = scrambled_values(n, levels, 7919);
+      for (bool ascending : { true, false }) {
+        std::vector<size_t> expected(n);
+        std::iota(expected.begin(), expected.end(), 0);
+        std::stable_sort(
+          expected.begin(), expected.end(), [&](size_t i, size_t j) {
+            return ascending ? (x[i] < x[j]) : (x[i] > x[j]);
+          });
+        test::check(wdm::utils::get_order(x, ascending) == expected,
+                    "get_order is a stable sort for n = " + std::to_string(n));
+      }
+    }
+  }
+}
+
+void
+test_sort_all()
+{
+  // the weights tell the observations apart
+  for (size_t n : { 0, 1, 50, 500 }) {
+    const auto x = scrambled_values(n, 4, 7919);
+    const auto y = scrambled_values(n, 3, 6007);
+    std::vector<double> weights(n);
+    std::iota(weights.begin(), weights.end(), 1.0);
+    auto xs = x, ys = y, ws = weights;
+    wdm::utils::sort_all(xs, ys, ws);
+    bool rows_kept = true, in_order = true;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t i = static_cast<size_t>(ws[k]) - 1;
+      rows_kept = rows_kept && (x[i] == xs[k]) && (y[i] == ys[k]);
+      if (k > 0) {
+        in_order =
+          in_order && std::make_tuple(xs[k - 1], ys[k - 1], ws[k - 1]) <
+                        std::make_tuple(xs[k], ys[k], ws[k]);
+      }
+    }
+    test::check(rows_kept, "sort_all keeps the observations together");
+    test::check(in_order, "sort_all orders by x, y, and appearance");
+  }
+}
+
+void
+test_merge_sort()
+{
+  for (size_t n = 0; n < 70; ++n) {
+    for (size_t levels : { 0, 1, 3 }) {
+      const auto x = scrambled_values(n, levels, 7919);
+      std::vector<double> weights(n);
+      for (size_t i = 0; i < n; ++i)
+        weights[i] = static_cast<double>(i % 4);
+      double inversions = 0.0, weighted_inversions = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+          if (x[i] > x[j]) {
+            inversions += 1.0;
+            weighted_inversions += weights[i] * weights[j];
+          }
+        }
+      }
+
+      const std::string size = " for n = " + std::to_string(n);
+      std::vector<double> unweighted;
+      auto xs = x;
+      double count = 2.0;
+      wdm::utils::merge_sort(xs, unweighted, count);
+      test::check(xs == sorted(x), "merge_sort sorts" + size);
+      test::check(count == 2.0 + inversions,
+                  "merge_sort adds the number of inversions" + size);
+
+      xs = x;
+      count = 2.0;
+      wdm::utils::merge_sort(xs, weights, count);
+      test::check(xs == sorted(x), "weighted merge_sort sorts" + size);
+      test::check(count == 2.0 + weighted_inversions,
+                  "merge_sort adds the weighted number of inversions" + size);
+    }
+  }
 }
 
 void
@@ -296,6 +411,9 @@ main()
 {
   test_rank_ties();
   test_order_within_ties();
+  test_order_matches_stable_sort();
+  test_sort_all();
+  test_merge_sort();
   test_tie_keys();
   test_random_ties_are_local();
   test_random_ranks_are_portable();

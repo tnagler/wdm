@@ -205,10 +205,12 @@ rank(std::vector<double> x,
 
   // permutation that brings 'x' in ascending order; under "random", ties are
   // ordered by the observations' keys, which makes the order total, so that
-  // no sort algorithm can arrange it differently
+  // no sort algorithm can arrange it differently. Without ties, only the soft
+  // ranking needs the keys.
   std::vector<size_t> perm = utils::get_order(x);
   std::vector<size_t> keys;
-  if (ties_method == "random") {
+  if ((ties_method == "random") &&
+      ((scale > 0.0) || utils::has_ties(x, perm))) {
     keys = tie_keys(n, seeds);
     utils::order_ties_by_key(perm, x, keys);
   }
