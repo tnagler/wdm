@@ -172,8 +172,7 @@ rank(std::vector<double> x,
       (ties_method != "first") && (ties_method != "random"))
     throw std::runtime_error(
       "ties method must be one of 'min', 'average', 'first', 'random'.");
-  if (!(scale >= 0.0) || std::isinf(scale))
-    throw std::runtime_error("scale must be finite and nonnegative.");
+  utils::validate_scale(scale);
 
   // set default weights if necessary
   size_t n = x.size();

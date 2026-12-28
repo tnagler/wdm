@@ -263,6 +263,39 @@ order_ties_by_key(std::vector<size_t>& perm,
   order_ties(perm, x, invert_permutation(keys));
 }
 
+//! checks that a scale is a distance.
+//! @param scale the scale.
+inline void
+validate_scale(double scale)
+{
+  if (!(scale >= 0.0) || std::isinf(scale))
+    throw std::runtime_error("scale must be finite and nonnegative.");
+}
+
+//! merges nearly equal values, so that they are tied: in ascending order, each
+//! run of values at most `scale` apart from the next gets its smallest value.
+//! @param x the vector.
+//! @param weights optionally, a vector of weights for the elements in `x`;
+//!   elements of weight zero are skipped, so that they cannot join two runs.
+//! @param scale the distance.
+inline void
+merge_near_ties(std::vector<double>& x,
+                const std::vector<double>& weights,
+                double scale)
+{
+  size_t last = x.size(); // the element before, in ascending order
+  double last_value = 0.0;
+  for (const size_t i : get_order(x)) {
+    if ((weights.size() > 0) && (weights[i] == 0.0))
+      continue;
+    const double value = x[i];
+    if ((last < x.size()) && (value - last_value <= scale))
+      x[i] = x[last];
+    last = i;
+    last_value = value;
+  }
+}
+
 //! sorts x, y, and weights in x order; break ties in according to y. Elements
 //! tied in both keep their order of appearance.
 //! @param x, y, weights input vectors.

@@ -49,6 +49,15 @@ that Hoeffding's D is two-sided only. Its weighted approximations use Kish's
 effective sample size and require enough effective observations for the
 selected transformation.
 
+### Ties and rounding
+
+Only equal values are tied by default. Values that should be equal but were
+computed along different paths differ by rounding errors, and every measure
+but Pearson's correlation then depends on their order. Pass a `scale` as the
+last argument of `wdm()` or `Indep_test` to tie neighboring values that are at
+most this far apart, in the units of the data. It should be well above the
+rounding errors and well below the distance between distinct values.
+
 ### Chatterjee's xi
 
 Chatterjee's xi measures dependence of `y` on `x`, so reversing its arguments
