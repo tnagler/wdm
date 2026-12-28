@@ -244,10 +244,13 @@ reference_chatterjee(std::vector<double> x,
                      std::vector<double> weights)
 {
   weights = case_weights(x.size(), weights);
+  // predictor ties are ordered by the observations' keys
+  const std::vector<size_t> keys =
+    wdm::impl::tie_keys(x.size(), wdm::impl::default_tie_seeds());
   std::vector<size_t> order(x.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
-    return x[i] < x[j];
+    return (x[i] < x[j]) || ((x[i] == x[j]) && (keys[i] < keys[j]));
   });
   double weight_sum = std::accumulate(weights.begin(), weights.end(), 0.0);
   std::vector<double> distribution_rank(x.size(), 0.0);
@@ -437,6 +440,17 @@ test_ties_and_endpoints()
     test::check_near(wdm::wdm(xy.first, xy.second, "hoeffding", many_weights),
                      reference_hoeffding(xy.first, xy.second, many_weights),
                      "weighted Hoeffding with many ties");
+    for (const auto& w : { std::vector<double>(), many_weights }) {
+      test::check_near(wdm::wdm(xy.first, xy.second, "kendall", w),
+                       reference_kendall(xy.first, xy.second, w),
+                       "Kendall with many ties");
+      test::check_near(wdm::wdm(xy.first, xy.second, "spearman", w),
+                       reference_spearman(xy.first, xy.second, w),
+                       "Spearman with many ties");
+      test::check_near(wdm::wdm(xy.first, xy.second, "chatterjee", w),
+                       reference_chatterjee(xy.first, xy.second, w),
+                       "Chatterjee with many ties");
+    }
   }
 
   std::vector<double> increasing{ 1, 2, 3, 4, 5, 6, 7, 8 };

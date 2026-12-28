@@ -114,8 +114,9 @@ test_order_within_ties()
   test::check(in_input_order, "'first' ranks many ties in input order");
 }
 
-//! `n` values in no particular order: `levels` distinct ones, or else mostly
-//! distinct ones of both signs and all magnitudes, with some special values.
+//! `n` values in no particular order: `levels` distinct ones, with zeros of
+//! both signs, or else mostly distinct ones of both signs and all magnitudes,
+//! with some special values.
 std::vector<double>
 scrambled_values(size_t n, size_t levels, size_t multiplier)
 {
@@ -131,6 +132,8 @@ scrambled_values(size_t n, size_t levels, size_t multiplier)
     const size_t k = ((i + 1) * multiplier) % 10007;
     if (levels > 0) {
       x[i] = static_cast<double>(k % levels) - 1.0;
+      if ((x[i] == 0.0) && (k % 2 == 0))
+        x[i] = -0.0;
     } else if (k % 20 == 0) {
       x[i] = special[(k / 20) % 7];
     } else {
@@ -246,6 +249,88 @@ test_tie_keys()
       if ((x[i] == x[j]) && (keys[i] < keys[j]))
         by_key = by_key && (ranks[i] < ranks[j]);
   test::check(by_key, "random ranks order ties by the keys");
+}
+
+//! the ranks from their definition: observation `i` counts `j` with weight
+//! `p_ij` (see `rank()`), and itself as its tie group is assigned a rank.
+std::vector<double>
+reference_ranks(const std::vector<double>& x,
+                std::vector<double> weights,
+                const std::string& ties_method,
+                const std::vector<size_t>& keys,
+                double scale)
+{
+  const size_t n = x.size();
+  weights.resize(n, 1.0);
+  const double mean = std::accumulate(weights.begin(), weights.end(), 0.0) /
+                      static_cast<double>(n);
+  const bool ordered = (ties_method == "first") || (ties_method == "random");
+  std::vector<double> ranks(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    size_t first = n; // of the observations tied with i
+    for (size_t j = 0; j < n; ++j) {
+      if ((x[j] == x[i]) && (first == n))
+        first = j;
+      if (j == i)
+        continue;
+      double tied = (ties_method == "average") ? 0.5 : 0.0;
+      if (ordered)
+        tied = ((ties_method == "first") ? (j < i) : (keys[j] < keys[i]));
+      double p = (x[j] < x[i]) ? 1.0 : 0.0;
+      if (x[j] == x[i]) {
+        p = tied;
+      } else if (scale > 0.0) {
+        const double distance = (x[i] - x[j]) / scale;
+        const double kappa = std::exp(-0.5 * distance * distance);
+        p = kappa * tied +
+            (1.0 - kappa) * 0.5 * std::erfc(-distance / std::sqrt(2.0));
+      }
+      ranks[i] += p * weights[j];
+    }
+    if (ordered) {
+      ranks[i] += weights[i];
+    } else if (ties_method == "min") {
+      ranks[i] += weights[first];
+    } else {
+      ranks[i] += 0.5 * (weights[i] + weights[first]);
+    }
+    ranks[i] /= mean;
+  }
+  return ranks;
+}
+
+void
+test_ranks_match_definition()
+{
+  const std::vector<int> seeds{ 5, 1 };
+  const double scale = 1.5e-8;
+  for (size_t n : { 90, 300 }) { // on both sides of where get_order() switches
+    const auto keys = wdm::impl::tie_keys(n, seeds);
+    const auto discrete = scrambled_values(n, 4, 7919);
+    // five crowds of values within a few scales, without and with exact ties
+    std::vector<double> crowded(n), crowded_ties(n), weights(n);
+    for (size_t i = 0; i < n; ++i) {
+      const double level = static_cast<double>((i * 7) % 5) / 5.0;
+      const size_t offset = (i * 7919) % n;
+      crowded[i] = level + 1e-9 * static_cast<double>(offset);
+      crowded_ties[i] = level + 1e-8 * static_cast<double>(offset % 4);
+      weights[i] = static_cast<double>(1 + (i * 5) % 7);
+    }
+    for (const auto& x : { discrete, crowded, crowded_ties }) {
+      for (const auto& w : { std::vector<double>(), weights }) {
+        for (const std::string method :
+             { "min", "average", "first", "random" }) {
+          for (double s : { 0.0, scale }) {
+            test::check_vector_near(wdm::impl::rank(x, w, method, seeds, s),
+                                    reference_ranks(x, w, method, keys, s),
+                                    "ranks by definition, '" + method +
+                                      "', n = " + std::to_string(n),
+                                    1e-9);
+          }
+        }
+      }
+    }
+  }
 }
 
 void
@@ -415,6 +500,7 @@ main()
   test_sort_all();
   test_merge_sort();
   test_tie_keys();
+  test_ranks_match_definition();
   test_random_ties_are_local();
   test_random_ranks_are_portable();
   test_rank0_ties();
