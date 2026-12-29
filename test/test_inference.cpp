@@ -211,6 +211,17 @@ test_kendall_tie_adjustment()
     kendall_score(triple_x, triple_y) /
       std::sqrt(kendall_score_variance(triple_x, triple_y)),
     "Kendall statistic includes triplet terms from both margins");
+
+  std::vector<double> many_x, many_y;
+  for (int i = 0; i < 300; ++i) {
+    many_x.push_back((i * 7) % 5);
+    many_y.push_back((i * i + 3 * i) % 11);
+  }
+  wdm::Indep_test many_result(many_x, many_y, "kendall");
+  test::check_near(many_result.statistic(),
+                   kendall_score(many_x, many_y) /
+                     std::sqrt(kendall_score_variance(many_x, many_y)),
+                   "Kendall statistic with many ties");
 }
 
 void

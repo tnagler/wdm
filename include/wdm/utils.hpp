@@ -7,7 +7,11 @@
 #pragma once
 
 #include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
+#include <cstring>
+#include <limits>
 #include <numeric>
 #include <stdexcept>
 #include <string>
@@ -123,6 +127,22 @@ invert_permutation(const std::vector<size_t>& perm)
   return inv_perm;
 }
 
+//! maps a double to an integer, such that the integers are ordered as the
+//! values are and zeros of either sign give the same integer.
+//! @param x the value.
+inline uint64_t
+sort_key(double x)
+{
+  static_assert(std::numeric_limits<double>::is_iec559 && sizeof(double) == 8,
+                "doubles must be IEEE 754 binary64 numbers.");
+  uint64_t bits;
+  std::memcpy(&bits, &x, sizeof(bits));
+  const uint64_t sign = static_cast<uint64_t>(1) << 63;
+  // the bits hold the sign and the magnitude, which orders positive values;
+  // negative ones are mirrored to below them
+  return (bits & sign) ? (0 - bits) : (bits | sign);
+}
+
 //! computes the permutation that brings a vector into order. Equal values
 //! keep their order of appearance, so the permutation is the same on every
 //! platform.
@@ -131,34 +151,93 @@ invert_permutation(const std::vector<size_t>& perm)
 inline std::vector<size_t>
 get_order(const std::vector<double>& x, bool ascending = true)
 {
-  size_t n = x.size();
+  const size_t n = x.size();
   std::vector<size_t> perm(n);
-  for (size_t i = 0; i < n; i++)
-    perm[i] = i;
-  auto sorter = [&](size_t i, size_t j) {
-    if (ascending)
-      return (x[i] < x[j]);
-    else
-      return (x[i] > x[j]);
+  if (n < 128) { // too short to pay for the counts of the radix sort
+    std::iota(perm.begin(), perm.end(), 0);
+    std::stable_sort(perm.begin(), perm.end(), [&](size_t i, size_t j) {
+      return ascending ? (x[i] < x[j]) : (x[i] > x[j]);
+    });
+    return perm;
+  }
+
+  // Radix sort: a stable pass over each byte of the keys, the lowest first.
+  // It compares nothing, so there are no branches to mispredict.
+  struct Element
+  {
+    uint64_t key;
+    size_t index;
   };
-  std::stable_sort(perm.begin(), perm.end(), sorter);
+  std::vector<Element> memory(2 * n);
+  Element *elements = memory.data(), *sorted = elements + n;
+  // how many keys have each value of each byte
+  std::array<std::array<size_t, 256>, 8> counts{};
+  for (size_t i = 0; i < n; ++i) {
+    const uint64_t key = ascending ? sort_key(x[i]) : ~sort_key(x[i]);
+    elements[i].key = key;
+    elements[i].index = i;
+    for (size_t byte = 0; byte < 8; ++byte)
+      ++counts[byte][(key >> (8 * byte)) & 255];
+  }
+  for (size_t byte = 0; byte < 8; ++byte) {
+    std::array<size_t, 256>& next = counts[byte];
+    if (next[(elements[0].key >> (8 * byte)) & 255] == n)
+      continue; // the same in all keys
+    // turn the counts into where the next element with each value goes
+    size_t start = 0;
+    for (size_t& slot : next) {
+      const size_t count = slot;
+      slot = start;
+      start += count;
+    }
+    for (size_t i = 0; i < n; ++i)
+      sorted[next[(elements[i].key >> (8 * byte)) & 255]++] = elements[i];
+    std::swap(elements, sorted);
+  }
+  for (size_t i = 0; i < n; ++i)
+    perm[i] = elements[i].index;
 
   return perm;
 }
 
-//! orders the ties of an ascending permutation by keys.
+//! arranges the elements of a vector in the order of a permutation.
+//! @param x the vector.
+//! @param perm the permutation; element `i` of the result is `x[perm[i]]`.
+inline std::vector<double>
+permute(const std::vector<double>& x, const std::vector<size_t>& perm)
+{
+  std::vector<double> res(perm.size());
+  for (size_t i = 0; i < perm.size(); ++i)
+    res[i] = x[perm[i]];
+  return res;
+}
+
+//! checks whether a vector has ties.
+//! @param x the vector.
+//! @param perm a permutation that sorts `x`.
+inline bool
+has_ties(const std::vector<double>& x, const std::vector<size_t>& perm)
+{
+  for (size_t i = 1; i < perm.size(); ++i) {
+    if (x[perm[i]] == x[perm[i - 1]])
+      return true;
+  }
+  return false;
+}
+
+//! orders the ties of an ascending permutation as another permutation does.
 //! @param perm a permutation that sorts `x` ascendingly; its runs of ties are
 //!   reordered in place.
 //! @param x the sorted vector.
-//! @param keys the keys of the elements of `x`, a permutation of
-//!   `0, ..., n - 1`.
-//! Ordering by (value, key) is then total, so this is the one permutation
-//! every sort algorithm would give. It takes linear time: the elements are
-//! visited in key order and each is appended to its run of ties.
+//! @param tie_order the elements of `x` in the order their ties should have, a
+//!   permutation of `0, ..., n - 1`.
+//! Ordering by (value, position in `tie_order`) is then total, so this is the
+//! one permutation every sort algorithm would give. It takes linear time: the
+//! elements are visited in `tie_order` and each is appended to its run of ties.
 inline void
-order_ties_by_key(std::vector<size_t>& perm,
-                  const std::vector<double>& x,
-                  const std::vector<size_t>& keys)
+order_ties(std::vector<size_t>& perm,
+           const std::vector<double>& x,
+           const std::vector<size_t>& tie_order)
 {
   const size_t n = perm.size();
   // each element's run of ties, and the next free slot of every run
@@ -168,46 +247,71 @@ order_ties_by_key(std::vector<size_t>& perm,
       next.push_back(j);
     run[perm[j]] = next.size() - 1;
   }
-  std::vector<size_t> by_key(n);
-  for (size_t i = 0; i < n; ++i)
-    by_key[keys[i]] = i;
-  for (const size_t i : by_key)
+  for (const size_t i : tie_order)
     perm[next[run[i]]++] = i;
 }
 
-//! sorts x, y, and weights in x order; break ties in according to y.
+//! orders the ties of an ascending permutation by keys.
+//! @param perm, x as for `order_ties()`.
+//! @param keys the keys of the elements of `x`, a permutation of
+//!   `0, ..., n - 1`.
+inline void
+order_ties_by_key(std::vector<size_t>& perm,
+                  const std::vector<double>& x,
+                  const std::vector<size_t>& keys)
+{
+  order_ties(perm, x, invert_permutation(keys));
+}
+
+//! checks that a scale is a distance.
+//! @param scale the scale.
+inline void
+validate_scale(double scale)
+{
+  if (!(scale >= 0.0) || std::isinf(scale))
+    throw std::runtime_error("scale must be finite and nonnegative.");
+}
+
+//! merges nearly equal values, so that they are tied: in ascending order, each
+//! run of values at most `scale` apart from the next gets its smallest value.
+//! @param x the vector.
+//! @param weights optionally, a vector of weights for the elements in `x`;
+//!   elements of weight zero are skipped, so that they cannot join two runs.
+//! @param scale the distance.
+inline void
+merge_near_ties(std::vector<double>& x,
+                const std::vector<double>& weights,
+                double scale)
+{
+  size_t last = x.size(); // the element before, in ascending order
+  double last_value = 0.0;
+  for (const size_t i : get_order(x)) {
+    if ((weights.size() > 0) && (weights[i] == 0.0))
+      continue;
+    const double value = x[i];
+    if ((last < x.size()) && (value - last_value <= scale))
+      x[i] = x[last];
+    last = i;
+    last_value = value;
+  }
+}
+
+//! sorts x, y, and weights in x order; break ties in according to y. Elements
+//! tied in both keep their order of appearance.
 //! @param x, y, weights input vectors.
 inline void
 sort_all(std::vector<double>& x,
          std::vector<double>& y,
          std::vector<double>& weights)
 {
-  size_t n = x.size();
-  std::vector<size_t> order(n);
-  for (size_t i = 0; i < n; i++)
-    order[i] = i;
-  auto sorter_with_tie_break = [&](size_t i, size_t j) {
-    return (x[i] < x[j]) || ((x[i] == x[j]) && (y[i] < y[j]));
-  };
-  std::sort(order.begin(), order.end(), sorter_with_tie_break);
+  std::vector<size_t> order = get_order(x);
+  if (has_ties(x, order))
+    order_ties(order, x, get_order(y));
 
-  std::vector<double> xx(n), yy(n);
-  for (size_t i = 0; i < n; i++) {
-    xx[i] = x[order[i]];
-    yy[i] = y[order[i]];
-  }
-
-  // sort weights accordingly
-  std::vector<double> w = weights;
-  if (weights.size() > 0) {
-    for (size_t i = 0; i < n; i++) {
-      w[i] = weights[order[i]];
-    }
-  }
-
-  x = xx;
-  y = yy;
-  weights = w;
+  x = permute(x, order);
+  y = permute(y, order);
+  if (weights.size() > 0)
+    weights = permute(weights, order);
 }
 
 //! count tied elements according to v_t and v_u in
@@ -387,65 +491,89 @@ count_joint_ties(const std::vector<double>& x,
   return count;
 }
 
-//! merge sort for a pair of vectors, counting inversions.
-//! @param vec container for the sorted elements.
-//! @param vec1, vec2 sorted input vectors to be merged.
-//! @param weights container for the weights corresponding to sorted elements
-//!   in `vec`; can be empty for unweighted counts.
-//! @param weights1, weights2 weights corresponding to input vectors `vec1`,
-//!   `vec2`; can be empty for unweighted counts.
-//! @param count counter to which the (weighted) number of inversions is added.
-inline void
-merge(std::vector<double>& vec,
-      const std::vector<double>& vec1,
-      const std::vector<double>& vec2,
-      std::vector<double>& weights,
-      const std::vector<double>& weights1,
-      const std::vector<double>& weights2,
-      double& count)
+//! merge sort of `n` elements, counting inversions.
+//! @param vec the elements to be sorted.
+//! @param buffer memory for `n` elements.
+//! @param n the number of elements.
+//! @return the number of inversions.
+inline uint64_t
+merge_sort(double* vec, double* buffer, size_t n)
 {
-  double w_acc = 0.0, w1_sum = 0.0;
-  bool weighted = (weights.size() > 0);
-  if (weighted) {
-    for (size_t i = 0; i < weights1.size(); i++)
-      w1_sum += weights1[i];
+  if (n < 2)
+    return 0;
+  const size_t half = n / 2;
+  uint64_t count = merge_sort(vec, buffer, half);
+  count += merge_sort(vec + half, buffer, n - half);
+
+  // Merge from both ends at once; [i, i_end) and [j, j_end) are what is left
+  // of the two halves. An element of the second half that is merged before
+  // others of the first is inverted with all of them. Which half comes next is
+  // unpredictable, so it enters as a number and not through a branch. A half
+  // that has run out needs no check: the element read in its place was merged
+  // at the other end, so it compares as it should.
+  std::copy(vec, vec + n, buffer);
+  size_t i = 0, i_end = half, j = half, j_end = n;
+  for (size_t k = 0; k < half; ++k) {
+    const size_t second = buffer[j] < buffer[i];
+    vec[k] = buffer[i + second * (j - i)];
+    count += second * (i_end - i);
+    j += second;
+    i += 1 - second;
+
+    const size_t first = buffer[j_end - 1] < buffer[i_end - 1];
+    vec[n - 1 - k] = buffer[j_end - 1 - first * (j_end - i_end)];
+    count += first * (j_end - j);
+    i_end -= first;
+    j_end -= 1 - first;
   }
-  size_t i, j, k;
-  for (i = 0, j = 0, k = 0; i < vec1.size() && j < vec2.size(); k++) {
-    if (vec1[i] <= vec2[j]) {
-      vec[k] = vec1[i];
-      if (weighted) {
-        weights[k] = weights1[i];
-        w_acc += weights1[i];
-      }
-      i++;
+  if (n % 2 == 1)
+    vec[half] = (i < i_end) ? buffer[i] : buffer[j];
+
+  return count;
+}
+
+//! merge sort of `n` elements and their weights, counting weighted inversions.
+//! @param vec, weights the elements to be sorted and their weights.
+//! @param buffer, weights_buffer memory for `n / 2` elements each.
+//! @param n the number of elements.
+//! @param count counter to which the products of the weights of all inverted
+//!   pairs are added.
+inline void
+merge_sort(double* vec,
+           double* weights,
+           double* buffer,
+           double* weights_buffer,
+           size_t n,
+           double& count)
+{
+  if (n < 2)
+    return;
+  const size_t half = n / 2;
+  merge_sort(vec, weights, buffer, weights_buffer, half, count);
+  merge_sort(
+    vec + half, weights + half, buffer, weights_buffer, n - half, count);
+
+  std::copy(vec, vec + half, buffer);
+  std::copy(weights, weights + half, weights_buffer);
+  double w_sum = 0.0, w_acc = 0.0;
+  for (size_t i = 0; i < half; ++i)
+    w_sum += weights_buffer[i];
+  size_t i = 0, j = half, k = 0;
+  for (; i < half && j < n; ++k) {
+    if (buffer[i] <= vec[j]) {
+      vec[k] = buffer[i];
+      weights[k] = weights_buffer[i];
+      w_acc += weights_buffer[i];
+      ++i;
     } else {
-      vec[k] = vec2[j];
-      if (weighted) {
-        weights[k] = weights2[j];
-        count += weights2[j] * (w1_sum - w_acc);
-      } else {
-        count += vec1.size() - i;
-      }
-      j++;
+      count += weights[j] * (w_sum - w_acc);
+      vec[k] = vec[j];
+      weights[k] = weights[j];
+      ++j;
     }
   }
-
-  while (i < vec1.size()) {
-    vec[k] = vec1[i];
-    if (weighted)
-      weights[k] = weights1[i];
-    k++;
-    i++;
-  }
-
-  while (j < vec2.size()) {
-    vec[k] = vec2[j];
-    if (weighted)
-      weights[k] = weights2[j];
-    k++;
-    j++;
-  }
+  std::copy(buffer + i, buffer + half, vec + k);
+  std::copy(weights_buffer + i, weights_buffer + half, weights + k);
 }
 
 //! sorting elements in a vector while counting inversions.
@@ -458,18 +586,18 @@ merge_sort(std::vector<double>& vec,
            std::vector<double>& weights,
            double& count)
 {
-  if (vec.size() > 1) {
-    size_t n = vec.size();
-    std::vector<double> vec1(vec.begin(), vec.begin() + n / 2);
-    std::vector<double> vec2(vec.begin() + n / 2, vec.end());
-
-    n = weights.size();
-    std::vector<double> weights1(weights.begin(), weights.begin() + n / 2);
-    std::vector<double> weights2(weights.begin() + n / 2, weights.end());
-
-    merge_sort(vec1, weights1, count);
-    merge_sort(vec2, weights2, count);
-    merge(vec, vec1, vec2, weights, weights1, weights2, count);
+  const size_t n = vec.size();
+  std::vector<double> buffer(n);
+  if (weights.size() == 0) {
+    count += static_cast<double>(merge_sort(vec.data(), buffer.data(), n));
+  } else {
+    std::vector<double> weights_buffer(n);
+    merge_sort(vec.data(),
+               weights.data(),
+               buffer.data(),
+               weights_buffer.data(),
+               n,
+               count);
   }
 }
 

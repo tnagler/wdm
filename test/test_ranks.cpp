@@ -1,6 +1,9 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
+#include <string>
+#include <tuple>
 #include <vector>
 #include <wdm/ranks.hpp>
 
@@ -111,6 +114,121 @@ test_order_within_ties()
   test::check(in_input_order, "'first' ranks many ties in input order");
 }
 
+//! `n` values in no particular order: `levels` distinct ones, with zeros of
+//! both signs, or else mostly distinct ones of both signs and all magnitudes,
+//! with some special values.
+std::vector<double>
+scrambled_values(size_t n, size_t levels, size_t multiplier)
+{
+  const double special[] = { 0.0,
+                             -0.0,
+                             std::numeric_limits<double>::infinity(),
+                             -std::numeric_limits<double>::infinity(),
+                             std::numeric_limits<double>::max(),
+                             std::numeric_limits<double>::denorm_min(),
+                             -std::numeric_limits<double>::denorm_min() };
+  std::vector<double> x(n);
+  for (size_t i = 0; i < n; ++i) {
+    const size_t k = ((i + 1) * multiplier) % 10007;
+    if (levels > 0) {
+      x[i] = static_cast<double>(k % levels) - 1.0;
+      if ((x[i] == 0.0) && (k % 2 == 0))
+        x[i] = -0.0;
+    } else if (k % 20 == 0) {
+      x[i] = special[(k / 20) % 7];
+    } else {
+      x[i] = std::ldexp(static_cast<double>(k) - 5000.5,
+                        static_cast<int>(k % 41) - 20);
+    }
+  }
+  return x;
+}
+
+void
+test_order_matches_stable_sort()
+{
+  // short vectors are sorted by another algorithm than long ones
+  for (size_t n : { 0, 1, 2, 60, 127, 128, 129, 1000 }) {
+    for (size_t levels : { 0, 1, 2, 9 }) {
+      const auto x = scrambled_values(n, levels, 7919);
+      for (bool ascending : { true, false }) {
+        std::vector<size_t> expected(n);
+        std::iota(expected.begin(), expected.end(), 0);
+        std::stable_sort(
+          expected.begin(), expected.end(), [&](size_t i, size_t j) {
+            return ascending ? (x[i] < x[j]) : (x[i] > x[j]);
+          });
+        test::check(wdm::utils::get_order(x, ascending) == expected,
+                    "get_order is a stable sort for n = " + std::to_string(n));
+      }
+    }
+  }
+}
+
+void
+test_sort_all()
+{
+  // the weights tell the observations apart
+  for (size_t n : { 0, 1, 50, 500 }) {
+    const auto x = scrambled_values(n, 4, 7919);
+    const auto y = scrambled_values(n, 3, 6007);
+    std::vector<double> weights(n);
+    std::iota(weights.begin(), weights.end(), 1.0);
+    auto xs = x, ys = y, ws = weights;
+    wdm::utils::sort_all(xs, ys, ws);
+    bool rows_kept = true, in_order = true;
+    for (size_t k = 0; k < n; ++k) {
+      const size_t i = static_cast<size_t>(ws[k]) - 1;
+      rows_kept = rows_kept && (x[i] == xs[k]) && (y[i] == ys[k]);
+      if (k > 0) {
+        in_order =
+          in_order && std::make_tuple(xs[k - 1], ys[k - 1], ws[k - 1]) <
+                        std::make_tuple(xs[k], ys[k], ws[k]);
+      }
+    }
+    test::check(rows_kept, "sort_all keeps the observations together");
+    test::check(in_order, "sort_all orders by x, y, and appearance");
+  }
+}
+
+void
+test_merge_sort()
+{
+  for (size_t n = 0; n < 70; ++n) {
+    for (size_t levels : { 0, 1, 3 }) {
+      const auto x = scrambled_values(n, levels, 7919);
+      std::vector<double> weights(n);
+      for (size_t i = 0; i < n; ++i)
+        weights[i] = static_cast<double>(i % 4);
+      double inversions = 0.0, weighted_inversions = 0.0;
+      for (size_t i = 0; i < n; ++i) {
+        for (size_t j = i + 1; j < n; ++j) {
+          if (x[i] > x[j]) {
+            inversions += 1.0;
+            weighted_inversions += weights[i] * weights[j];
+          }
+        }
+      }
+
+      const std::string size = " for n = " + std::to_string(n);
+      std::vector<double> unweighted;
+      auto xs = x;
+      double count = 2.0;
+      wdm::utils::merge_sort(xs, unweighted, count);
+      test::check(xs == sorted(x), "merge_sort sorts" + size);
+      test::check(count == 2.0 + inversions,
+                  "merge_sort adds the number of inversions" + size);
+
+      xs = x;
+      count = 2.0;
+      wdm::utils::merge_sort(xs, weights, count);
+      test::check(xs == sorted(x), "weighted merge_sort sorts" + size);
+      test::check(count == 2.0 + weighted_inversions,
+                  "merge_sort adds the weighted number of inversions" + size);
+    }
+  }
+}
+
 void
 test_tie_keys()
 {
@@ -131,6 +249,88 @@ test_tie_keys()
       if ((x[i] == x[j]) && (keys[i] < keys[j]))
         by_key = by_key && (ranks[i] < ranks[j]);
   test::check(by_key, "random ranks order ties by the keys");
+}
+
+//! the ranks from their definition: observation `i` counts `j` with weight
+//! `p_ij` (see `rank()`), and itself as its tie group is assigned a rank.
+std::vector<double>
+reference_ranks(const std::vector<double>& x,
+                std::vector<double> weights,
+                const std::string& ties_method,
+                const std::vector<size_t>& keys,
+                double scale)
+{
+  const size_t n = x.size();
+  weights.resize(n, 1.0);
+  const double mean = std::accumulate(weights.begin(), weights.end(), 0.0) /
+                      static_cast<double>(n);
+  const bool ordered = (ties_method == "first") || (ties_method == "random");
+  std::vector<double> ranks(n, 0.0);
+  for (size_t i = 0; i < n; ++i) {
+    size_t first = n; // of the observations tied with i
+    for (size_t j = 0; j < n; ++j) {
+      if ((x[j] == x[i]) && (first == n))
+        first = j;
+      if (j == i)
+        continue;
+      double tied = (ties_method == "average") ? 0.5 : 0.0;
+      if (ordered)
+        tied = ((ties_method == "first") ? (j < i) : (keys[j] < keys[i]));
+      double p = (x[j] < x[i]) ? 1.0 : 0.0;
+      if (x[j] == x[i]) {
+        p = tied;
+      } else if (scale > 0.0) {
+        const double distance = (x[i] - x[j]) / scale;
+        const double kappa = std::exp(-0.5 * distance * distance);
+        p = kappa * tied +
+            (1.0 - kappa) * 0.5 * std::erfc(-distance / std::sqrt(2.0));
+      }
+      ranks[i] += p * weights[j];
+    }
+    if (ordered) {
+      ranks[i] += weights[i];
+    } else if (ties_method == "min") {
+      ranks[i] += weights[first];
+    } else {
+      ranks[i] += 0.5 * (weights[i] + weights[first]);
+    }
+    ranks[i] /= mean;
+  }
+  return ranks;
+}
+
+void
+test_ranks_match_definition()
+{
+  const std::vector<int> seeds{ 5, 1 };
+  const double scale = 1.5e-8;
+  for (size_t n : { 90, 300 }) { // on both sides of where get_order() switches
+    const auto keys = wdm::impl::tie_keys(n, seeds);
+    const auto discrete = scrambled_values(n, 4, 7919);
+    // five crowds of values within a few scales, without and with exact ties
+    std::vector<double> crowded(n), crowded_ties(n), weights(n);
+    for (size_t i = 0; i < n; ++i) {
+      const double level = static_cast<double>((i * 7) % 5) / 5.0;
+      const size_t offset = (i * 7919) % n;
+      crowded[i] = level + 1e-9 * static_cast<double>(offset);
+      crowded_ties[i] = level + 1e-8 * static_cast<double>(offset % 4);
+      weights[i] = static_cast<double>(1 + (i * 5) % 7);
+    }
+    for (const auto& x : { discrete, crowded, crowded_ties }) {
+      for (const auto& w : { std::vector<double>(), weights }) {
+        for (const std::string method :
+             { "min", "average", "first", "random" }) {
+          for (double s : { 0.0, scale }) {
+            test::check_vector_near(wdm::impl::rank(x, w, method, seeds, s),
+                                    reference_ranks(x, w, method, keys, s),
+                                    "ranks by definition, '" + method +
+                                      "', n = " + std::to_string(n),
+                                    1e-9);
+          }
+        }
+      }
+    }
+  }
 }
 
 void
@@ -222,6 +422,98 @@ test_rank0_ties()
                           "weighted rank0 average ties");
 }
 
+// The largest distance between the soft ranks and their definition, summed over
+// all pairs in extended precision, relative to the number of observations.
+double
+soft_rank_error(const std::vector<double>& x,
+                const std::vector<double>& weights,
+                const std::string& method,
+                double scale)
+{
+  const auto soft = wdm::impl::rank(x, weights, method, { 3 }, scale);
+  const auto hard = wdm::impl::rank(x, weights, method, { 3 });
+  const auto keys = wdm::impl::tie_keys(x.size(), { 3 });
+  long double total = 0.0L, n = 0.0L;
+  for (size_t j = 0; j < x.size(); ++j) {
+    if (!std::isnan(x[j])) {
+      total += weights[j];
+      n += 1.0L;
+    }
+  }
+  long double error = 0.0L;
+  for (size_t i = 0; i < x.size(); ++i) {
+    if (std::isnan(x[i])) {
+      test::check(std::isnan(soft[i]), "soft ranks of missing values");
+      continue;
+    }
+    long double shift = 0.0L;
+    for (size_t j = 0; j < x.size(); ++j) {
+      if (std::isnan(x[j]) || (x[j] == x[i]))
+        continue;
+      const long double g = (static_cast<long double>(x[i]) - x[j]) / scale;
+      const long double kappa = std::exp(-0.5L * g * g);
+      const long double phi = 0.5L * std::erfc(-g / std::sqrt(2.0L));
+      long double tie = 0.0L;
+      if (method == "average")
+        tie = 0.5L;
+      else if (method == "first")
+        tie = (j < i) ? 1.0L : 0.0L;
+      else if (method == "random")
+        tie = (keys[j] < keys[i]) ? 1.0L : 0.0L;
+      shift += weights[j] * (kappa * tie + (1.0L - kappa) * phi -
+                             ((g > 0.0L) ? 1.0L : 0.0L));
+    }
+    error = std::max(error, std::fabs(hard[i] + shift * n / total - soft[i]));
+  }
+  return static_cast<double>(error / n);
+}
+
+void
+test_soft_ranks_match_definition()
+{
+  // sqrt(epsilon) is the scale vinecopulib ranks its copula data with
+  for (double scale : { 1.4901161193847656e-08, 1e-3, 0.3 }) {
+    const std::string at = ", 1 / scale = " + std::to_string(1.0 / scale);
+    for (const std::string method : { "min", "average", "first", "random" }) {
+      // The worst case of the power series: a crowd that spans a whole scale
+      // and has nearly all the weight at one of its ends, seen from its other
+      // members and from probes on either side, too sparse to join a crowd.
+      for (bool at_start : { true, false }) {
+        std::vector<double> x, w;
+        for (int i = 0; i <= 40; ++i) {
+          x.push_back(0.5 + scale * 0.999999 * i / 40.0);
+          w.push_back((i == (at_start ? 0 : 40)) ? 1.0 : 1e-8);
+        }
+        for (int i = 0; i < 33; ++i) {
+          x.push_back(0.5 - scale * (1.01 + 0.2371 * i));
+          x.push_back(0.5 + scale * (2.01 + 0.2371 * i));
+          w.push_back(1e-8);
+          w.push_back(1e-8);
+        }
+        test::check_near(soft_rank_error(x, w, method, scale),
+                         0.0,
+                         "soft ranks near a one-sided crowd, " + method + at,
+                         3e-14);
+      }
+
+      // crowds of all sizes, with ties, missing values and unequal weights, and
+      // two values with only each other within reach
+      std::vector<double> x = { -10.0, -10.0 + 1.5 * scale }, w = { 1.0, 0.5 };
+      for (int i = 0; i < 600; ++i) {
+        const double level = (i * 7) % 5, offset = (i * 37) % 101;
+        const double width = 0.02 * level * level * scale;
+        x.push_back((i % 11 == 0) ? std::numeric_limits<double>::quiet_NaN()
+                                  : level + width * offset);
+        w.push_back(std::pow(10.0, -((i * 13) % 7)));
+      }
+      test::check_near(soft_rank_error(x, w, method, scale),
+                       0.0,
+                       "soft ranks match their definition, " + method + at,
+                       3e-14);
+    }
+  }
+}
+
 void
 test_soft_ranks()
 {
@@ -296,11 +588,16 @@ main()
 {
   test_rank_ties();
   test_order_within_ties();
+  test_order_matches_stable_sort();
+  test_sort_all();
+  test_merge_sort();
   test_tie_keys();
+  test_ranks_match_definition();
   test_random_ties_are_local();
   test_random_ranks_are_portable();
   test_rank0_ties();
   test_soft_ranks();
+  test_soft_ranks_match_definition();
   test_fenwick_tree();
   return test::finish();
 }

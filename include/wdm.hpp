@@ -15,6 +15,8 @@
 #include "wdm/prho.hpp"
 #include "wdm/srho.hpp"
 
+#include <utility>
+
 //! Weighted dependence measures
 namespace wdm {
 
@@ -59,13 +61,13 @@ wdm(std::vector<double> x,
     return std::numeric_limits<double>::quiet_NaN();
 
   if (methods::is_hoeffding(method))
-    return impl::hoeffd(x, y, weights);
+    return impl::hoeffd(std::move(x), std::move(y), std::move(weights));
   if (methods::is_kendall(method))
-    return impl::ktau(x, y, weights);
+    return impl::ktau(std::move(x), std::move(y), std::move(weights));
   if (methods::is_pearson(method))
-    return impl::prho(x, y, weights);
+    return impl::prho(std::move(x), std::move(y), std::move(weights));
   if (methods::is_spearman(method))
-    return impl::srho(x, y, weights);
+    return impl::srho(std::move(x), std::move(y), std::move(weights));
   if (methods::is_blomqvist(method))
     return impl::bbeta(x, y, weights);
   if (methods::is_chatterjee(method)) {
@@ -73,6 +75,47 @@ wdm(std::vector<double> x,
     return std::get<0>(xi_and_std);
   }
   throw std::runtime_error("method not implemented.");
+}
+
+//! Calculates a weighted or unweighted dependence measure, with nearly equal
+//! values tied.
+//! @param x, y, method, weights, remove_missing, seeds as for the overload
+//!   without `scale`.
+//! @param scale the distance up to which neighboring values of a variable are
+//!   tied, in the units of the data; zero ties equal values only.
+//!
+//! @details
+//! Values that should be equal but were computed along different paths differ
+//! by rounding errors, and every measure but Pearson's correlation then depends
+//! on their order. A `scale` well above these errors ties them. It should be
+//! well below the distance between distinct values: a run of values each within
+//! `scale` of the next is tied as a whole. Pearson's correlation has no ties
+//! and does not depend on `scale`.
+//! @return As for the overload without `scale`.
+//! @throws std::runtime_error under the same conditions as that overload, or if
+//!   `scale` is negative or not finite.
+inline double
+wdm(std::vector<double> x,
+    std::vector<double> y,
+    std::string method,
+    std::vector<double> weights,
+    bool remove_missing,
+    std::vector<int> seeds,
+    double scale)
+{
+  utils::check_sizes(x, y, weights);
+  utils::validate_scale(scale);
+  if ((scale > 0.0) && !methods::is_pearson(method)) {
+    utils::preproc(x, y, weights, method, remove_missing);
+    utils::merge_near_ties(x, weights, scale);
+    utils::merge_near_ties(y, weights, scale);
+  }
+  return wdm(std::move(x),
+             std::move(y),
+             std::move(method),
+             std::move(weights),
+             remove_missing,
+             std::move(seeds));
 }
 
 //! Asymptotic independence test based on a dependence measure.
@@ -125,6 +168,8 @@ public:
   //!    to be continuous. Set this to `false` for a discrete response even if
   //!    the sample has no observed response ties. Observed ties always override
   //!    this value.
+  //! @param scale the distance up to which neighboring values of a variable are
+  //!    tied, for the estimate and the test alike; see `wdm()`.
   //! @throws std::runtime_error for invalid inputs, method or alternative
   //!   names, unsupported Hoeffding alternatives, or unavailable weighted
   //!   Chatterjee inference for a discrete or tied response.
@@ -135,11 +180,13 @@ public:
              bool remove_missing = true,
              std::string alternative = "two-sided",
              std::vector<int> seeds = std::vector<int>(),
-             bool y_continuous = true)
+             bool y_continuous = true,
+             double scale = 0.0)
     : method_(method)
     , alternative_(alternative)
   {
     utils::check_sizes(x, y, weights);
+    utils::validate_scale(scale);
     if (utils::preproc(x, y, weights, method, remove_missing) == "return_nan") {
       n_eff_ = utils::effective_sample_size(x.size(), weights);
       estimate_ = std::numeric_limits<double>::quiet_NaN();
@@ -147,6 +194,10 @@ public:
       p_value_ = std::numeric_limits<double>::quiet_NaN();
     } else {
       n_eff_ = utils::effective_sample_size(x.size(), weights);
+      if ((scale > 0.0) && !methods::is_pearson(method)) {
+        utils::merge_near_ties(x, weights, scale);
+        utils::merge_near_ties(y, weights, scale);
+      }
       if (methods::is_chatterjee(method)) {
         auto stats = impl::cxi(x, y, weights, true, "max", seeds, y_continuous);
         estimate_ = std::get<0>(stats);

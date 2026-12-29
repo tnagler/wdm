@@ -42,6 +42,51 @@ tie_keys(size_t n, std::vector<int> seeds = std::vector<int>())
   return keys;
 }
 
+//! many distinct values within one `scale`, which act on the soft rank of an
+//! observation through the moments of their offsets from the middle.
+struct Crowd
+{
+  // The offsets d of x_j are at most 1/2 scale. The Taylor series of p_ij in d
+  // leaves out at most 2^-25 / 25! max |p^(25)| < 3e-17 after 25 terms, as
+  // |He_k(x)| exp(-x^2 / 4) <= 1.09 sqrt(k!) (Cramer) bounds the derivatives of
+  // kappa and Phi, and with Leibniz' rule those of kappa * Phi.
+  static const size_t terms = 25;
+
+  size_t first, last; // the groups of equal values, up to `last`
+  double middle;
+  std::vector<size_t> members; // in the order ties are broken in
+  std::vector<double> moments; // of the members before each one, then of all
+
+  //! the weight that precedes a value `t` scales above the middle, if a tie
+  //! puts `share` of the weight in row `tied` of the moments before it.
+  double weight_before(double t, double share, size_t tied) const
+  {
+    const double* before = &moments[tied * terms];
+    const double* all = &moments[moments.size() - terms];
+    const double density = 0.39894228040143267794; // 1 / sqrt(2 * pi)
+    // the coefficients of kappa, kappa^2, Phi and kappa * Phi, by recurrences
+    // that follow from kappa'(x) = -x kappa(x) and Phi' = density * kappa
+    double kappa = std::exp(-0.5 * t * t), square = kappa * kappa;
+    double phi = 0.5 * std::erfc(-t * 0.70710678118654752440);
+    double both = kappa * phi;
+    double kappa1 = 0.0, square1 = 0.0, both1 = 0.0; // the preceding ones
+    double sum = share * kappa * before[0] + (phi - both) * all[0];
+    for (size_t k = 1; k < terms; ++k) {
+      const double inv = 1.0 / static_cast<double>(k);
+      const double both2 = both1, square2 = square1, kappa2 = kappa1;
+      both1 = both;
+      square1 = square;
+      kappa1 = kappa;
+      both = inv * (t * both1 - both2 - density * square1);
+      square = 2.0 * inv * (t * square1 - square2);
+      kappa = inv * (t * kappa1 - kappa2);
+      phi = -density * inv * kappa1;
+      sum += share * kappa * before[k] + (phi - both) * all[k];
+    }
+    return sum;
+  }
+};
+
 //! adds to ranks by value the parts of `rank()`'s soft ranking that differ
 //! from them: the terms between distinct values within `9 * scale` of each
 //! other. Exact ties keep the ranks their ties method gave them.
@@ -81,6 +126,8 @@ soften_ranks(std::vector<double>& ranks,
     cum[k + 1] = cum[k] + weights[order[k]];
   }
   group.push_back(order.size());
+  const size_t n_groups = group.size() - 1;
+  auto value = [&](size_t a) { return values[order[group[a]]]; };
 
   // beyond `reach` scales, both terms of p_ij are exactly 0 or 1 in double
   // precision, which is the ranking by value
@@ -90,24 +137,89 @@ soften_ranks(std::vector<double>& ranks,
   auto before = [&](size_t j, size_t i) {
     return keys.empty() ? (j < i) : (keys[j] < keys[i]);
   };
-  size_t lo = 0, hi = 0;
-  for (size_t a = 0; a + 1 < group.size(); ++a) {
-    const double va = values[order[group[a]]];
-    while ((va - values[order[group[lo]]]) / scale > reach) {
+  const bool by_order = (ties_method == "first") || (ties_method == "random");
+  const double share = by_order ? 1.0 : (ties_method == "average") ? 0.5 : 0.0;
+
+  // a series takes about as long as the sum over `crowded` groups
+  const size_t crowded = 8;
+  std::vector<Crowd> crowds;
+  for (size_t a = 0; a + crowded <= n_groups; ++a) {
+    if ((value(a + crowded - 1) - value(a)) / scale > 1.0) {
+      continue;
+    }
+    Crowd c;
+    c.first = a;
+    c.middle = value(a) + 0.5 * scale;
+    for (c.last = a + crowded; c.last < n_groups; ++c.last) {
+      if ((value(c.last) - value(a)) / scale > 1.0) {
+        break;
+      }
+    }
+    c.members.assign(order.begin() + static_cast<std::ptrdiff_t>(group[a]),
+                     order.begin() +
+                       static_cast<std::ptrdiff_t>(group[c.last]));
+    if (by_order) {
+      std::sort(c.members.begin(), c.members.end(), before);
+    }
+    std::vector<double> sum(Crowd::terms, 0.0);
+    for (size_t i : c.members) {
+      if (by_order) {
+        c.moments.insert(c.moments.end(), sum.begin(), sum.end());
+      }
+      double power = weights[i];
+      for (double& s : sum) {
+        s += power;
+        power *= (values[i] - c.middle) / scale;
+      }
+    }
+    c.moments.insert(c.moments.end(), sum.begin(), sum.end());
+    a = c.last - 1;
+    crowds.push_back(std::move(c));
+  }
+
+  size_t lo = 0, hi = 0, next = 0; // `next` is the first crowd within reach
+  for (size_t a = 0; a < n_groups; ++a) {
+    const double va = value(a);
+    while ((va - value(lo)) / scale > reach) {
       ++lo;
     }
-    while ((hi + 1 < group.size()) &&
-           (values[order[group[hi]]] - va) / scale <= reach) {
+    while ((hi < n_groups) && (value(hi) - va) / scale <= reach) {
       ++hi;
+    }
+    if (hi == lo + 1) {
+      continue; // no other value within reach
+    }
+    while ((next < crowds.size()) && (crowds[next].last <= lo)) {
+      ++next;
     }
     for (size_t k = group[a]; k < group[a + 1]; ++k) {
       const size_t i = order[k];
       double shift = 0.0;
+      size_t crowd = next;
       for (size_t b = lo; b < hi; ++b) {
+        if ((crowd < crowds.size()) && (b >= crowds[crowd].first)) {
+          const Crowd& c = crowds[crowd++];
+          b = c.last - 1;
+          size_t row = 0;
+          if (by_order) {
+            row = static_cast<size_t>(
+              std::lower_bound(c.members.begin(), c.members.end(), i, before) -
+              c.members.begin());
+          }
+          // the ranking by value counts the lower groups whole, and has the
+          // ties with the observation
+          const size_t below = std::min(std::max(a, c.first), c.last);
+          shift += c.weight_before((va - c.middle) / scale, share, row) -
+                   (cum[group[below]] - cum[group[c.first]]);
+          if ((a >= c.first) && (a < c.last)) {
+            shift -= share * (cum[by_order ? k : group[a + 1]] - cum[group[a]]);
+          }
+          continue;
+        }
         if (b == a) {
           continue;
         }
-        const double gs = (va - values[order[group[b]]]) / scale;
+        const double gs = (va - value(b)) / scale;
         const double kappa = std::exp(-0.5 * gs * gs);
         const double phi = 0.5 * std::erfc(-gs * inv_sqrt2);
         const double whole = cum[group[b + 1]] - cum[group[b]];
@@ -172,8 +284,7 @@ rank(std::vector<double> x,
       (ties_method != "first") && (ties_method != "random"))
     throw std::runtime_error(
       "ties method must be one of 'min', 'average', 'first', 'random'.");
-  if (!(scale >= 0.0) || std::isinf(scale))
-    throw std::runtime_error("scale must be finite and nonnegative.");
+  utils::validate_scale(scale);
 
   // set default weights if necessary
   size_t n = x.size();
@@ -205,10 +316,12 @@ rank(std::vector<double> x,
 
   // permutation that brings 'x' in ascending order; under "random", ties are
   // ordered by the observations' keys, which makes the order total, so that
-  // no sort algorithm can arrange it differently
+  // no sort algorithm can arrange it differently. Without ties, only the soft
+  // ranking needs the keys.
   std::vector<size_t> perm = utils::get_order(x);
   std::vector<size_t> keys;
-  if (ties_method == "random") {
+  if ((ties_method == "random") &&
+      ((scale > 0.0) || utils::has_ties(x, perm))) {
     keys = tie_keys(n, seeds);
     utils::order_ties_by_key(perm, x, keys);
   }

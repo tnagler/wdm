@@ -1,5 +1,6 @@
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -244,10 +245,13 @@ reference_chatterjee(std::vector<double> x,
                      std::vector<double> weights)
 {
   weights = case_weights(x.size(), weights);
+  // predictor ties are ordered by the observations' keys
+  const std::vector<size_t> keys =
+    wdm::impl::tie_keys(x.size(), wdm::impl::default_tie_seeds());
   std::vector<size_t> order(x.size());
   std::iota(order.begin(), order.end(), 0);
   std::sort(order.begin(), order.end(), [&](size_t i, size_t j) {
-    return x[i] < x[j];
+    return (x[i] < x[j]) || ((x[i] == x[j]) && (keys[i] < keys[j]));
   });
   double weight_sum = std::accumulate(weights.begin(), weights.end(), 0.0);
   std::vector<double> distribution_rank(x.size(), 0.0);
@@ -437,6 +441,17 @@ test_ties_and_endpoints()
     test::check_near(wdm::wdm(xy.first, xy.second, "hoeffding", many_weights),
                      reference_hoeffding(xy.first, xy.second, many_weights),
                      "weighted Hoeffding with many ties");
+    for (const auto& w : { std::vector<double>(), many_weights }) {
+      test::check_near(wdm::wdm(xy.first, xy.second, "kendall", w),
+                       reference_kendall(xy.first, xy.second, w),
+                       "Kendall with many ties");
+      test::check_near(wdm::wdm(xy.first, xy.second, "spearman", w),
+                       reference_spearman(xy.first, xy.second, w),
+                       "Spearman with many ties");
+      test::check_near(wdm::wdm(xy.first, xy.second, "chatterjee", w),
+                       reference_chatterjee(xy.first, xy.second, w),
+                       "Chatterjee with many ties");
+    }
   }
 
   std::vector<double> increasing{ 1, 2, 3, 4, 5, 6, 7, 8 };
@@ -476,6 +491,129 @@ test_ties_and_endpoints()
               "Chatterjee is asymmetric");
 }
 
+//! merges near-ties from their definition: every value becomes the smallest one
+//! that it is linked to through steps of at most `scale` between observations
+//! of positive weight.
+std::vector<double>
+reference_merge(const std::vector<double>& x,
+                std::vector<double> weights,
+                double scale)
+{
+  weights = case_weights(x.size(), weights);
+  std::vector<double> merged = x;
+  for (bool changed = true; changed;) {
+    changed = false;
+    for (size_t i = 0; i < x.size(); ++i) {
+      for (size_t j = 0; j < x.size(); ++j) {
+        if ((weights[i] > 0.0) && (weights[j] > 0.0) &&
+            (std::fabs(x[i] - x[j]) <= scale) && (merged[j] < merged[i])) {
+          merged[i] = merged[j];
+          changed = true;
+        }
+      }
+    }
+  }
+  return merged;
+}
+
+void
+test_near_ties()
+{
+  const std::vector<std::string> methods{
+    "kendall", "spearman", "blomqvist", "hoeffding", "chatterjee"
+  };
+  const double scale = 1.5e-8;
+  // on both sides of where the sorting switches algorithms
+  for (size_t n : { 40, 90, 300 }) {
+    // few levels, the same with rounding errors, and values whose distances are
+    // on both sides of the scale
+    std::vector<double> x(n), y(n), noisy_x(n), noisy_y(n), weights(n);
+    std::vector<double> close_x(n), close_y(n);
+    for (size_t i = 0; i < n; ++i) {
+      x[i] = static_cast<double>((i * 7) % 5) / 5.0;
+      y[i] = static_cast<double>((i * i + 3 * i) % 11) / 11.0;
+      noisy_x[i] = x[i] + 1e-15 * static_cast<double>((i * 13) % 17);
+      noisy_y[i] = y[i] - 1e-12 * static_cast<double>((i * 11) % 19);
+      close_x[i] = x[i] + 4e-9 * static_cast<double>((i * i * 7919) % 101);
+      close_y[i] = y[i] + 4e-9 * static_cast<double>((i * i * 104729) % 97);
+      weights[i] = static_cast<double>(1 + (i * 5) % 7);
+    }
+    const auto size = ", n = " + std::to_string(n);
+    for (const auto& w : { std::vector<double>(), weights }) {
+      for (const auto& method : methods) {
+        auto tied = [&](const std::vector<double>& a,
+                        const std::vector<double>& b,
+                        double s) {
+          return wdm::wdm(a, b, method, w, true, {}, s);
+        };
+        test::check(tied(noisy_x, noisy_y, 0.0) ==
+                      wdm::wdm(noisy_x, noisy_y, method, w),
+                    method + " does not change with a scale of zero" + size);
+        test::check_near(tied(noisy_x, noisy_y, scale),
+                         wdm::wdm(x, y, method, w),
+                         method + " ignores rounding errors" + size);
+        test::check_near(tied(noisy_y, noisy_x, scale),
+                         wdm::wdm(y, x, method, w),
+                         method + " ignores them in either order" + size);
+        test::check_near(tied(close_x, close_y, scale),
+                         wdm::wdm(reference_merge(close_x, w, scale),
+                                  reference_merge(close_y, w, scale),
+                                  method,
+                                  w),
+                         method + " with near-ties by definition" + size);
+      }
+      test::check(std::fabs(wdm::wdm(noisy_x, noisy_y, "kendall", w) -
+                            wdm::wdm(x, y, "kendall", w)) > 1e-3,
+                  "Kendall depends on rounding errors by default" + size);
+      test::check_near(
+        wdm::wdm(close_x, close_y, "kendall", w, true, {}, scale),
+        reference_kendall(reference_merge(close_x, w, scale),
+                          reference_merge(close_y, w, scale),
+                          w),
+        "Kendall with near-ties over all pairs" + size);
+      test::check(wdm::wdm(close_x, close_y, "pearson", w, true, {}, scale) ==
+                    wdm::wdm(close_x, close_y, "pearson", w),
+                  "Pearson has no ties" + size);
+
+      wdm::Indep_test exact(x, y, "kendall", w);
+      wdm::Indep_test near(
+        noisy_x, noisy_y, "kendall", w, true, "two-sided", {}, true, scale);
+      test::check_near(
+        near.estimate(), exact.estimate(), "near-ties in the estimate" + size);
+      test::check_near(near.statistic(),
+                       exact.statistic(),
+                       "near-ties in Kendall's test" + size);
+    }
+  }
+
+  // a run of near-ties is tied as a whole, but rows without weight or with
+  // missing values do not join two runs
+  const std::vector<double> a{ 1, 1.5, 2, 3, 4 }, b{ 5, 1, 2, 4, 3 };
+  test::check_near(wdm::wdm(a, b, "kendall", {}, true, {}, 0.5),
+                   wdm::wdm({ 1, 1, 1, 3, 4 }, b, "kendall"),
+                   "a run of near-ties is tied as a whole");
+  const double without = wdm::wdm({ 1, 2, 3, 4 }, { 5, 2, 4, 3 }, "kendall");
+  test::check_near(wdm::wdm(a, b, "kendall", { 1, 0, 1, 1, 1 }, true, {}, 0.5),
+                   without,
+                   "a row without weight does not tie others");
+  test::check_near(
+    wdm::wdm(a, { 5, NAN, 2, 4, 3 }, "kendall", {}, true, {}, 0.5),
+    without,
+    "a row with a missing value does not tie others");
+
+  for (double bad : { -1.0,
+                      std::numeric_limits<double>::infinity(),
+                      std::numeric_limits<double>::quiet_NaN() }) {
+    test::check_throws([&]() { wdm::wdm(a, b, "kendall", {}, true, {}, bad); },
+                       "wdm rejects a scale that is not a finite distance");
+    test::check_throws(
+      [&]() {
+        wdm::Indep_test(a, b, "kendall", {}, true, "two-sided", {}, true, bad);
+      },
+      "Indep_test rejects a scale that is not a finite distance");
+  }
+}
+
 } // namespace
 
 int
@@ -486,5 +624,6 @@ main()
   test_invariances();
   test_zero_weight_equivalence();
   test_ties_and_endpoints();
+  test_near_ties();
   return test::finish();
 }

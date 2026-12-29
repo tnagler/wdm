@@ -47,9 +47,9 @@ ktau(std::vector<double> x,
   double ties_y = utils::count_tied_pairs(y, weights);
 
   // 3. Calculate Kendall's tau.
-  if (weights.size() == 0)
-    weights = std::vector<double>(x.size(), 1.0);
-  double num_pairs = utils::perm_sum(weights, 2);
+  double n = static_cast<double>(x.size());
+  double num_pairs =
+    (weights.size() == 0) ? (n * n - n) / 2 : utils::perm_sum(weights, 2);
   double num_c = num_pairs - (num_d + ties_x + ties_y - ties_both);
   double tau = num_c - num_d;
   tau /= std::sqrt((num_pairs - ties_x) * (num_pairs - ties_y));

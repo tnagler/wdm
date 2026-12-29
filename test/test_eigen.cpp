@@ -36,6 +36,25 @@ main()
     return 1;
   }
 
+  // the first column has few levels, up to rounding errors
+  Eigen::MatrixXd exact(40, 2), noisy(40, 2);
+  for (int i = 0; i < 40; ++i) {
+    exact.row(i) << (i * 7) % 4, (i * i) % 23;
+    noisy.row(i) << exact(i, 0) + 1e-14 * ((i * 11) % 13), exact(i, 1);
+  }
+  const double tau = wdm::wdm(exact, "kendall")(0, 1);
+  const double vector_tau =
+    wdm::wdm(noisy.col(0), noisy.col(1), "kendall", {}, true, {}, 1e-8);
+  const Eigen::MatrixXd matrix_tau =
+    wdm::wdm(noisy, "kendall", {}, true, {}, 1e-8);
+  if (std::fabs(vector_tau - tau) > 1e-12 ||
+      std::fabs(matrix_tau(0, 1) - tau) > 1e-12 ||
+      std::fabs(matrix_tau(1, 0) - tau) > 1e-12 ||
+      std::fabs(wdm::wdm(noisy, "kendall")(0, 1) - tau) < 1e-3) {
+    std::cout << "FAILED: the Eigen overloads pass the scale on" << std::endl;
+    return 1;
+  }
+
   std::cout << "all Eigen checks passed" << std::endl;
   return 0;
 }
