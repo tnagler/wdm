@@ -422,6 +422,98 @@ test_rank0_ties()
                           "weighted rank0 average ties");
 }
 
+// The largest distance between the soft ranks and their definition, summed over
+// all pairs in extended precision, relative to the number of observations.
+double
+soft_rank_error(const std::vector<double>& x,
+                const std::vector<double>& weights,
+                const std::string& method,
+                double scale)
+{
+  const auto soft = wdm::impl::rank(x, weights, method, { 3 }, scale);
+  const auto hard = wdm::impl::rank(x, weights, method, { 3 });
+  const auto keys = wdm::impl::tie_keys(x.size(), { 3 });
+  long double total = 0.0L, n = 0.0L;
+  for (size_t j = 0; j < x.size(); ++j) {
+    if (!std::isnan(x[j])) {
+      total += weights[j];
+      n += 1.0L;
+    }
+  }
+  long double error = 0.0L;
+  for (size_t i = 0; i < x.size(); ++i) {
+    if (std::isnan(x[i])) {
+      test::check(std::isnan(soft[i]), "soft ranks of missing values");
+      continue;
+    }
+    long double shift = 0.0L;
+    for (size_t j = 0; j < x.size(); ++j) {
+      if (std::isnan(x[j]) || (x[j] == x[i]))
+        continue;
+      const long double g = (static_cast<long double>(x[i]) - x[j]) / scale;
+      const long double kappa = std::exp(-0.5L * g * g);
+      const long double phi = 0.5L * std::erfc(-g / std::sqrt(2.0L));
+      long double tie = 0.0L;
+      if (method == "average")
+        tie = 0.5L;
+      else if (method == "first")
+        tie = (j < i) ? 1.0L : 0.0L;
+      else if (method == "random")
+        tie = (keys[j] < keys[i]) ? 1.0L : 0.0L;
+      shift += weights[j] * (kappa * tie + (1.0L - kappa) * phi -
+                             ((g > 0.0L) ? 1.0L : 0.0L));
+    }
+    error = std::max(error, std::fabs(hard[i] + shift * n / total - soft[i]));
+  }
+  return static_cast<double>(error / n);
+}
+
+void
+test_soft_ranks_match_definition()
+{
+  // sqrt(epsilon) is the scale vinecopulib ranks its copula data with
+  for (double scale : { 1.4901161193847656e-08, 1e-3, 0.3 }) {
+    const std::string at = ", 1 / scale = " + std::to_string(1.0 / scale);
+    for (const std::string method : { "min", "average", "first", "random" }) {
+      // The worst case of the power series: a crowd that spans a whole scale
+      // and has nearly all the weight at one of its ends, seen from its other
+      // members and from probes on either side, too sparse to join a crowd.
+      for (bool at_start : { true, false }) {
+        std::vector<double> x, w;
+        for (int i = 0; i <= 40; ++i) {
+          x.push_back(0.5 + scale * 0.999999 * i / 40.0);
+          w.push_back((i == (at_start ? 0 : 40)) ? 1.0 : 1e-8);
+        }
+        for (int i = 0; i < 33; ++i) {
+          x.push_back(0.5 - scale * (1.01 + 0.2371 * i));
+          x.push_back(0.5 + scale * (2.01 + 0.2371 * i));
+          w.push_back(1e-8);
+          w.push_back(1e-8);
+        }
+        test::check_near(soft_rank_error(x, w, method, scale),
+                         0.0,
+                         "soft ranks near a one-sided crowd, " + method + at,
+                         3e-14);
+      }
+
+      // crowds of all sizes, with ties, missing values and unequal weights, and
+      // two values with only each other within reach
+      std::vector<double> x = { -10.0, -10.0 + 1.5 * scale }, w = { 1.0, 0.5 };
+      for (int i = 0; i < 600; ++i) {
+        const double level = (i * 7) % 5, offset = (i * 37) % 101;
+        const double width = 0.02 * level * level * scale;
+        x.push_back((i % 11 == 0) ? std::numeric_limits<double>::quiet_NaN()
+                                  : level + width * offset);
+        w.push_back(std::pow(10.0, -((i * 13) % 7)));
+      }
+      test::check_near(soft_rank_error(x, w, method, scale),
+                       0.0,
+                       "soft ranks match their definition, " + method + at,
+                       3e-14);
+    }
+  }
+}
+
 void
 test_soft_ranks()
 {
@@ -505,6 +597,7 @@ main()
   test_random_ranks_are_portable();
   test_rank0_ties();
   test_soft_ranks();
+  test_soft_ranks_match_definition();
   test_fenwick_tree();
   return test::finish();
 }
